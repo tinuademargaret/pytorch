@@ -111,13 +111,14 @@ def _lazy_init(
     state: _FSDPState,
     root_module: nn.Module,
 ) -> _FSDPState:
+    # why do we need to double check the finalization of the parameter device/dtype and the FSDP hierarchy?
     """
     Performs initialization lazily, typically right before the first forward
     pass. The laziness is needed to ensure that the parameter device/dtype and
     the FSDP hierarchy have finalized. This method's actual logic only runs on
     the root FSDP instance, which performs initialization for all non-root FSDP
     instances to avoid partial initialization.
-
+    # what is non-composable code path?
     For the non-composable code path, ``state`` and ``root_module`` should be
     the same, namely the FSDP instance itself.
     """
@@ -185,6 +186,23 @@ def _share_state_and_init_handle_attrs(
     # Update _has_optim_in_backward for each handle.
     for handle in root_state._all_handles:
         flat_param = handle.flat_param
+        # When use_orig_params=False, optimizers should only interact with the flat_param,
+        # not the original parameters. However, if _in_backward_optimizers exists on the
+        # flat_param itself (rather than its constituent _params), this indicates the
+        # optimizer is trying to run in backward with use_orig_params=False, which is
+        # not supported since the optimizer needs access to the original parameter views.
+        # The _in_backward_optimizers attribute should only exist on the original
+        # parameters (flat_param._params) when use_orig_params=True. If it exists on
+        # the flat_param itself, this indicates the user tried to register an optimizer
+        # for backward passes directly on the flat parameter, which is invalid -
+        # optimizer in backward requires use_orig_params=True since it needs to operate
+        # on the original parameter views, not the flat parameter.
+        # Looking at _post_backward_use_sharded_grad_views in _runtime_utils.py:
+        # When use_orig_params=True, the optimizer step is called on each original
+        # parameter that has _in_backward_optimizers. When use_orig_params=False,
+        # we operate on the flat_param directly. So finding _in_backward_optimizers
+        # on the flat_param indicates the user tried to register an optimizer
+        # for backward without use_orig_params=True enabled.
         if hasattr(flat_param, "_in_backward_optimizers"):
             raise RuntimeError(
                 "FSDP optimizer in backward only supported with use_orig_params=True!"
@@ -290,7 +308,10 @@ def _unshard(
         ran_pre_unshard = handle.pre_unshard()
     if ran_pre_unshard:
         unshard_stream.wait_stream(pre_unshard_stream)
-    if state.limit_all_gathers:
+    # When true, we synchronize with previous all-gather operations before starting new ones
+    # This ensures previous operations complete and memory is freed before proceeding,
+    # preventing too many concurrent all-gathers from consuming excessive GPU memory
+    if state.limit_all_gathers:  # Prevent memory spikes from concurrent all-gathers
         event = state._free_event_queue.dequeue_if_needed()
         if event:
             with torch.profiler.record_function(
@@ -368,6 +389,7 @@ def _pre_forward(
     with torch.profiler.record_function("FullyShardedDataParallel._pre_forward"):
         # For `fully_shard` + `checkpoint`, skip pre-forward logic in the
         # recomputed forward
+
         if handle and handle._training_state == HandleTrainingState.BACKWARD_PRE:
             # For both checkpoint implementations, we do not need to re-cast
             # inputs here since they will be checkpointed in the low precision
@@ -417,8 +439,10 @@ def _pre_forward_unshard(
         _unshard(state, handle, state._unshard_stream, state._pre_unshard_stream)
     handle._needs_pre_forward_unshard = False
     # Don't wait during trace
+    # during torch compile, code is being analyzed to create a optimized graph so the operations are not executes so there's no point waitind
     if not torch.distributed._functional_collectives.is_torchdynamo_compiling():
         current_stream = state._device_handle.current_stream()
+
         if state._unshard_event is not None:
             current_stream.wait_event(state._unshard_event)
             state._unshard_event = None
@@ -582,6 +606,7 @@ def _root_pre_forward(
             for handle in handles:
                 handle._needs_pre_forward_unshard = True
                 handle._prefetched = False
+        # why do we use the f methods on the root module; init_stream, _wait_for_computation_stream, _reset_flat_param_grad_info_if_needed
         _wait_for_computation_stream(
             state._device_handle.current_stream(),
             state._unshard_stream,
@@ -857,7 +882,7 @@ def _reduce_grad(state: _FSDPState, handle: FlatParamHandle) -> None:
             group=pg,
         )
         if uses_hybrid_sharded_strategy:
-            # Don't wait during trace
+            # Don't wait during trace_check_grad_to_accumulate
             if not torch.distributed._functional_collectives.is_torchdynamo_compiling():
                 state._all_reduce_stream.wait_stream(state._post_backward_stream)
             with state._device_handle.stream(state._all_reduce_stream):
@@ -1245,9 +1270,10 @@ def _get_handle_to_prefetch(
     order and the current training state.
     """
     training_state = _get_training_state(current_handle)
+
     valid_training_states = (
         HandleTrainingState.BACKWARD_PRE,
-        HandleTrainingState.BACKWARD_POST,
+        HandleTrainingState.BACKWARD_POST,  # why do we need to prefetch post backward?
         HandleTrainingState.FORWARD,
     )
     _p_assert(
@@ -1263,7 +1289,7 @@ def _get_handle_to_prefetch(
     ) or (
         training_state == HandleTrainingState.BACKWARD_POST
         and state.backward_prefetch == BackwardPrefetch.BACKWARD_POST
-    ):
+    ):  #  target handle here is not a list tho but eod.get_handle_to_backward_prefetch claims to return a list
         target_handle_candidate = eod.get_handle_to_backward_prefetch(current_handle)
         if (
             target_handle_candidate
@@ -1451,6 +1477,7 @@ def _register_post_backward_hook(
         if already_registered or not flat_param.requires_grad:
             return
         # Get the `AccumulateGrad` object
+        # triggers the creation of the grad_fn since it might not exist yet at this point
         temp_flat_param = flat_param.expand_as(flat_param)
         _p_assert(
             temp_flat_param.grad_fn is not None,

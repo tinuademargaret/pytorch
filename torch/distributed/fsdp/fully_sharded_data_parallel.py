@@ -403,6 +403,7 @@ class FullyShardedDataParallel(nn.Module, _FSDPState):
         module: nn.Module,
         process_group: ProcessGroupType = None,
         sharding_strategy: Optional[ShardingStrategy] = None,
+        # determines if parameters should be offloaded to cpu when not in use for computation
         cpu_offload: Optional[CPUOffload] = None,
         auto_wrap_policy: Optional[
             Union[Callable, ModuleWrapPolicy, CustomPolicy]
@@ -481,6 +482,7 @@ class FullyShardedDataParallel(nn.Module, _FSDPState):
 
         backward_prefetch_limit = 1
         forward_prefetch_limit = 1
+        # assigns state variables like self.cpu_offload = cpu_offload
         _init_core_state(
             self,
             sharding_strategy,
@@ -491,11 +493,16 @@ class FullyShardedDataParallel(nn.Module, _FSDPState):
             backward_prefetch_limit,
             forward_prefetch_limit,
         )
+        # same as _init_core state but for runtime variables
         _init_runtime_state(self)
+        # similar to _init_core
         _init_prefetching_state(self, backward_prefetch, forward_prefetch)
+        # similar to _init_core
         _init_buffer_state(self, module)
         # extension needs to be set before `_init_param_handle_from_module()`
+        # for DTensor integration
         _init_extension(self, device_mesh)
+        # this is where materialization of deffered parameter initialization happens
         _init_param_handle_from_module(
             self,
             module,
@@ -504,6 +511,8 @@ class FullyShardedDataParallel(nn.Module, _FSDPState):
             sync_module_states,
         )
         self._fsdp_wrapped_module = module
+        # whether fsdp exposes the original params(views of flat params) or flat params to the user via module.named_parameters()
+        # come back here when I have more context
         if not use_orig_params:
             _check_orig_params_flattened(self, self._ignored_params)
             _register_flat_param(self, self)
@@ -511,6 +520,7 @@ class FullyShardedDataParallel(nn.Module, _FSDPState):
         # `_state_dict_type` controls the `state_dict()` behavior, which is
         # implemented using post-save and pre-load hooks
         _init_state_dict_state(self)
+        # registers pre save preload postsave and postload hooks
         _register_all_state_dict_hooks(self)
         self._zero_scalar = None
 
@@ -723,9 +733,9 @@ class FullyShardedDataParallel(nn.Module, _FSDPState):
             if prev_state_dict_type is None:
                 prev_state_dict_type = submodule._state_dict_type
             else:
-                assert prev_state_dict_type == submodule._state_dict_type, (
-                    "All FSDP modules should have the same state_dict_type."
-                )
+                assert (
+                    prev_state_dict_type == submodule._state_dict_type
+                ), "All FSDP modules should have the same state_dict_type."
             if prev_state_dict_config is None:
                 prev_state_dict_config = submodule._state_dict_config
             else:
@@ -738,9 +748,7 @@ class FullyShardedDataParallel(nn.Module, _FSDPState):
                 assert isinstance(
                     submodule._optim_state_dict_config,
                     type(prev_optim_state_dict_config),
-                ), (
-                    "All FSDP modules must have the same type of optim_state_dict_config."
-                )
+                ), "All FSDP modules must have the same type of optim_state_dict_config."
 
             submodule._state_dict_type = state_dict_type
             submodule._state_dict_config = state_dict_config
@@ -2155,9 +2163,9 @@ def _get_param_to_fqn(
     """
     param_to_param_names = _get_param_to_fqns(model)
     for param_names in param_to_param_names.values():
-        assert len(param_names) > 0, (
-            "`_get_param_to_fqns()` should not construct empty lists"
-        )
+        assert (
+            len(param_names) > 0
+        ), "`_get_param_to_fqns()` should not construct empty lists"
         if len(param_names) > 1:
             raise RuntimeError(
                 "Each parameter should only map to one parameter name but got "

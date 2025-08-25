@@ -413,6 +413,7 @@ class FlatParameter(nn.Parameter, metaclass=_FlatParameterMeta):
         self._is_padding_mask = is_padding_mask
 
         numels_without_padding: list[int] = []
+        # Improvement: we can use an array to store numels and use boolean index with is_padding_mask to get the numels without padding
         for numel, is_padding in zip(numels, is_padding_mask):
             if not is_padding:
                 numels_without_padding.append(numel)
@@ -500,6 +501,8 @@ class FlatParamHandle:
         *,
         fsdp_extension: Optional[FSDPExtensions] = None,
     ):
+
+        # this is not doing anything
         super().__init__()
         params = list(params)
         if len(params) == 0:
@@ -538,6 +541,7 @@ class FlatParamHandle:
             )
         # Only align addresses for `use_orig_params=True` (for now)
         align_addresses = use_orig_params
+        # Just assigns the function to get the views
         self._init_get_unflat_views_fn(align_addresses)
         self.device = device
         self._device_handle = _FSDPDeviceHandle.from_device(self.device)
@@ -666,6 +670,7 @@ class FlatParamHandle:
             ):
                 if param not in params_set:
                     continue
+                # is this shared param like tied embeddings in a transformer?
                 if param in shared_param_memo:  # shared reference
                     prim_module, prim_module_name, prim_param_name = shared_param_memo[
                         param
@@ -683,6 +688,8 @@ class FlatParamHandle:
                     )
                 else:
                     if aligned_numel > 0:
+                        # (total_numel % aligned_numel) how many elements are left after fitting all the elements in batches of aligned_numel
+                        # numel_to_pad is then the number of elements needed to pad the remaining elements to be up to aligned_numel
                         numel_to_pad = aligned_numel - (total_numel % aligned_numel)
                         if numel_to_pad > 0 and numel_to_pad < aligned_numel:
                             padding_tensor = _construct_padding_tensor(
@@ -770,6 +777,7 @@ class FlatParamHandle:
             is_padding_mask,
         )
 
+    # this basically means that when you are splitting a module into units one consideration you have to make is that parameters in a unit have the same dtype, device and requires_grad
     def _validate_tensors_to_flatten(
         self, tensors: list[Union[Tensor, nn.Parameter]]
     ) -> tuple:
@@ -859,9 +867,11 @@ class FlatParamHandle:
                 total_numel += numel_to_pad
         else:
             flat_tensors = [
-                torch.flatten(_detach_if_needed(tensor))
-                if _is_truly_contiguous(tensor)
-                else _detach_if_needed(tensor).as_strided((tensor.numel(),), (1,))
+                (
+                    torch.flatten(_detach_if_needed(tensor))
+                    if _is_truly_contiguous(tensor)
+                    else _detach_if_needed(tensor).as_strided((tensor.numel(),), (1,))
+                )
                 for tensor in tensors
             ]
         return torch.cat(flat_tensors, dim=0)
@@ -940,6 +950,7 @@ class FlatParamHandle:
                 allocated = flat_param._typed_storage()._size() > 0
                 if allocated:
                     flat_param._typed_storage()._resize_(0)
+            # replacea the storage and data of flat param with sharded flat param
             flat_param.set_(sharded_flat_param)  # type: ignore[call-overload]
             start_idx = sharded_flat_param.numel() * self.rank
             end_idx = sharded_flat_param.numel() * (self.rank + 1) - 1  # inclusive
@@ -984,9 +995,9 @@ class FlatParamHandle:
         shard_param_infos = self._get_shard_metadata(
             unsharded_start_idx, unsharded_end_idx
         )
-        assert len(shard_param_infos) == flat_param._num_params, (
-            f"Expects length {flat_param._num_params} but got {len(shard_param_infos)}"
-        )
+        assert (
+            len(shard_param_infos) == flat_param._num_params
+        ), f"Expects length {flat_param._num_params} but got {len(shard_param_infos)}"
         flat_param._shard_param_infos = shard_param_infos  # type: ignore[attr-defined]
         flat_param._shard_numel_padded = numel_padded  # type: ignore[attr-defined]
 
@@ -1002,9 +1013,9 @@ class FlatParamHandle:
         unsharded flat parameter specifying the shard.
         """
         flat_param_offsets = self._get_flat_param_offsets()
-        assert len(flat_param_offsets) == len(self.flat_param._numels_with_padding), (
-            f"Expected {len(self.flat_param._numels_with_padding)} but got {len(flat_param_offsets)}"
-        )
+        assert len(flat_param_offsets) == len(
+            self.flat_param._numels_with_padding
+        ), f"Expected {len(self.flat_param._numels_with_padding)} but got {len(flat_param_offsets)}"
         shard_param_infos: list[_ShardParamInfo] = []
         sharded_flat_param_numel = unsharded_end_idx - unsharded_start_idx + 1
         # `unsharded_param_start_idx` and `unsharded_param_end_idx` are indices
@@ -1081,9 +1092,9 @@ class FlatParamHandle:
         else:
             chunk = chunks[rank]
         numel_to_pad = chunks[0].numel() - chunk.numel()
-        assert numel_to_pad >= 0, (
-            "Chunk's size should be at most the first chunk's size"
-        )
+        assert (
+            numel_to_pad >= 0
+        ), "Chunk's size should be at most the first chunk's size"
         return chunk, numel_to_pad
 
     @staticmethod
@@ -1462,10 +1473,17 @@ class FlatParamHandle:
 
         This is a view into the *padded* unsharded flat parameter.
         """
+        # first of all this attribute _unpadded_unsharded_size doesn't give the unpadded unsharded size of the flat param
+        # also for the slicing of the flat_param_part, the padding is distributed across each actual param in flat param so i'm not sure the slicing gives the unpadded flat_param in the way that is intended.
+        # one way to confirm this is to check that the size of padded_unsharded_flat_param is the same as the size of the flat_param_part
         unsharded_size = self.flat_param._unpadded_unsharded_size
+
         flat_param_part = padded_unsharded_flat_param[: unsharded_size.numel()]
         # slicing [:] is not visible to autograd because of .data
         self.flat_param.data = flat_param_part
+        print(f"unsharded_size: {unsharded_size}")
+        print(f"padded_unsharded_flat_param: {padded_unsharded_flat_param.shape}")
+        print(f"flat_param_part: {flat_param_part.shape}")
         in_forward = self._training_state == HandleTrainingState.FORWARD
         in_pre_backward = self._training_state == HandleTrainingState.BACKWARD_PRE
         if self._use_orig_params:
@@ -1856,9 +1874,11 @@ class FlatParamHandle:
             tensor = flat_param
         views = (
             _ext_post_unflatten_transform(
-                subtensor.view(shape)
-                if contiguous
-                else subtensor.as_strided(shape, stride),
+                (
+                    subtensor.view(shape)
+                    if contiguous
+                    else subtensor.as_strided(shape, stride)
+                ),
                 param_extension,
                 self._fsdp_extension,
             )
@@ -1897,10 +1917,12 @@ class FlatParamHandle:
                 continue
             views.append(
                 _ext_post_unflatten_transform(
-                    split.view(flat_param._shapes[idx])
-                    if flat_param._contiguities[idx]
-                    else split.as_strided(
-                        flat_param._shapes[idx], flat_param._strides[idx]
+                    (
+                        split.view(flat_param._shapes[idx])
+                        if flat_param._contiguities[idx]
+                        else split.as_strided(
+                            flat_param._shapes[idx], flat_param._strides[idx]
+                        )
                     ),
                     flat_param._param_extensions[idx],
                     self._fsdp_extension,

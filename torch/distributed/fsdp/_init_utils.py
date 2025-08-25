@@ -243,9 +243,9 @@ def _init_inter_node_process_group(
         if local_rank == my_local_rank:
             inter_node_pg = grp
 
-    assert inter_node_pg is not None, (
-        f"{my_local_rank} expected to assign inter-node pg, but did not"
-    )
+    assert (
+        inter_node_pg is not None
+    ), f"{my_local_rank} expected to assign inter-node pg, but did not"
     return inter_node_pg
 
 
@@ -563,6 +563,7 @@ def _init_param_handle_from_module(
     sync_module_states: bool,
 ) -> _FSDPState:
     """Initialize a ``FlatParamHandle`` from a module ``fully_sharded_module``."""
+    # makes sure that module is fully on one device
     _check_single_device_module(fully_sharded_module, state._ignored_params, device_id)
     device_from_device_id = _get_device_from_device_id(
         device_id, state.rank, state._device_handle
@@ -909,6 +910,7 @@ def _materialize_meta_module(
                 has_module_states = len(list(module_state_iter)) > 0
                 if has_module_states:
                     module.to_empty(device=materialization_device, recurse=False)
+                    # this method is not implemented in the Module base class but in many of it's subclasses.
                     module.reset_parameters()  # type: ignore[operator]
     except BaseException as e:
         warnings.warn(

@@ -103,6 +103,7 @@ class _ExecOrderData:
         for _ in range(self._backward_prefetch_limit):
             if target_index < 0:
                 break
+            # does this not overide the handle from the previous iteration?
             target_handle = self.handles_post_forward_order[target_index]
             target_index -= 1
         return target_handle
@@ -227,6 +228,7 @@ class _ExecOrderData:
                     2,
                 ):
                     if n1 != n2:
+                        # number of parameters here means number of flat parameters
                         raise RuntimeError(
                             f"{msg_prefix} rank {r1} is all-gathering {n1} parameters "
                             f"while rank {r2} is all-gathering {n2} parameters"
@@ -250,7 +252,8 @@ class _ExecOrderData:
                         (
                             rank,
                             world_indices[
-                                rank * num_valid_indices : (rank + 1)
+                                rank
+                                * num_valid_indices : (rank + 1)
                                 * num_valid_indices
                             ],
                         )

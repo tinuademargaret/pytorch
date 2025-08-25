@@ -68,9 +68,9 @@ def _unpack_kwargs(
     flat_args: tuple[Any, ...], kwarg_keys: tuple[str, ...]
 ) -> tuple[tuple[Any, ...], dict[str, Any]]:
     """See _pack_kwargs."""
-    assert len(kwarg_keys) <= len(flat_args), (
-        f"too many keys {len(kwarg_keys)} vs. {len(flat_args)}"
-    )
+    assert len(kwarg_keys) <= len(
+        flat_args
+    ), f"too many keys {len(kwarg_keys)} vs. {len(flat_args)}"
     if len(kwarg_keys) == 0:
         return flat_args, {}
     args = flat_args[: -len(kwarg_keys)]
@@ -318,6 +318,7 @@ def _sync_params_and_buffers(
 ) -> None:
     """Synchronize ``module_states`` (list of tensors) across all processes by broadcasting them from rank 0."""
     if len(module_states) > 0:
+        # broadcast_coalesced modifies tensors in place
         dist._broadcast_coalesced(
             process_group, module_states, broadcast_bucket_size, src
         )
